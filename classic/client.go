@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/pkg/errors"
@@ -34,6 +35,7 @@ type Client struct {
 	Username     string
 	Password     string
 	Endpoint     string
+	mu           sync.Mutex
 	authAttempts int
 	useAuthToken bool
 	authToken    *AuthToken
@@ -79,6 +81,13 @@ func NewClient(domain string, username string, password string, client *http.Cli
 // required for newer server versions https://developer.jamf.com/jamf-pro/docs/getting-started-2#bearer-tokens
 // https://developer.jamf.com/jamf-pro/docs/classic-api-authentication-changes
 func (j *Client) GetAuthToken() error {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	return j.getAuthTokenLocked()
+}
+
+// getAuthTokenLocked fetches a new auth token. Caller must hold j.mu.
+func (j *Client) getAuthTokenLocked() error {
 	ep := fmt.Sprintf("%s/api/v1/auth/token", j.Domain)
 	req, err := http.NewRequestWithContext(context.Background(), "POST", ep, nil)
 	if err != nil {
@@ -109,6 +118,8 @@ func (j *Client) GetAuthToken() error {
 }
 
 func (j *Client) AuthToken() *AuthToken {
+	j.mu.Lock()
+	defer j.mu.Unlock()
 	return j.authToken
 }
 
@@ -121,20 +132,26 @@ func (j *Client) makeAPIrequest(r *http.Request, v interface{}) error {
 	r.Header.Set("Strict-Transport-Security", "max-age=31536000 ; includeSubDomains")
 
 	if j.useAuthToken {
+		// Lock to safely read/refresh the token, then unlock before the
+		// network call so concurrent requests are not serialized.
+		j.mu.Lock()
 		expired, err := j.authToken.IsExpired()
 		if err != nil {
+			j.mu.Unlock()
 			return err
 		}
 
 		if expired {
 			if j.authAttempts < maxAuthAttempts {
-				if err := j.GetAuthToken(); err != nil {
+				if err := j.getAuthTokenLocked(); err != nil {
+					j.mu.Unlock()
 					return errors.Wrapf(err, "error making %s request to %s: unauthorized", r.Method, r.URL)
 				}
 			}
 		}
 
 		r.Header.Set("Authorization", fmt.Sprintf("Bearer %s", j.authToken.Token))
+		j.mu.Unlock()
 	} else {
 		r.SetBasicAuth(j.Username, j.Password)
 	}
